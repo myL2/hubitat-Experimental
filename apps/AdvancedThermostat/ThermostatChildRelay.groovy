@@ -216,7 +216,7 @@ def afterRelayRefresh() {
 // ======================================================================================
 
 String getOperatingState() {
-    return state.zoneState ?: "idle"
+    return state.zoneState ?: (state.operatingState ?: "idle")   // operatingState: installs from before 1.1, until their first update
 }
 
 // settings.pump: a bare "pump" here would resolve to this getter and recurse.

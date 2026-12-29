@@ -32,6 +32,8 @@
  *
  *  Changelog:
  *
+ *  v1.3.1 (2026-12-29) - ?async=true saves a staged upload from a background job (/savejob): compiling a 500 KB driver outlasts the relay
+ *  v1.3.0 (2026-12-29) - Chunked uploads (/upload/:name) so sources over the cloud relay's 128 KB limit can be pushed; ?upload= on code create/update and self
  *  v1.2.0 (2026-11-25) - monitor_push tool: configure, preview and send the Guardian's monitoring push to the web app
  *  v1.1.5 (2026-10-02) - Hub 4xx (e.g. deleted device id) answered as not found, without an error log entry
  *  v1.1.4 (2026-10-02) - read_file / write_file tools for the hub File Manager (e.g. custom driver profiles)
@@ -49,7 +51,7 @@ import groovy.json.JsonOutput
 import groovy.json.JsonSlurper
 import groovy.transform.Field
 
-@Field static final String APP_VERSION = "1.2.0"
+@Field static final String APP_VERSION = "1.3.1"
 @Field static final String HUB = "http://127.0.0.1:8080"
 @Field static final List SUPPORTED_PROTOCOLS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]
 
@@ -117,6 +119,8 @@ mappings {
     path("/self")                 { action: [GET: "restSelfStatus", PUT: "restSelfUpdate", POST: "restSelfUpdate"] }
     path("/monitor")              { action: [GET: "restMonitor"] }
     path("/file/:name")           { action: [GET: "restReadFile", PUT: "restWriteFile", POST: "restWriteFile"] }
+    path("/upload/:name")         { action: [PUT: "restUpload", POST: "restUpload", DELETE: "restUploadDelete"] }
+    path("/savejob")              { action: [GET: "restSaveJob"] }
 }
 
 def installed() { initialize() }
@@ -316,10 +320,13 @@ def restGetCode() {
         return renderJson([success: false, error: e.message], 400)
     }
 }
-def restCreateCode() { restWrap { createCode(reqType(params.type), reqStr(rawBody(), "request body")) } }
-def restUpdateCode() {
-    restWrap { updateCode(reqType(params.type), reqId(params.id), reqStr(rawBody(), "request body"), params.version) }
+def restCreateCode() {
+    restWrap { params.async == "true" ? scheduleSave("create", reqType(params.type), null) : withUpload { src -> createCode(reqType(params.type), src) } }
 }
+def restUpdateCode() {
+    restWrap { params.async == "true" ? scheduleSave("update", reqType(params.type), reqId(params.id)) : withUpload { src -> updateCode(reqType(params.type), reqId(params.id), src, params.version) } }
+}
+def restSaveJob()      { restWrap { atomicState.saveJob ?: [phase: "none"] } }
 def restDeleteCode()      { restWrap { deleteCode(reqType(params.type), reqId(params.id), params.confirm == "true") } }
 def restGetDevice()       { restWrap { getDevice(reqId(params.id)) } }
 def restGetDeviceEvents() { restWrap { getDeviceEvents(reqId(params.id), (params.max ?: 50) as Integer) } }
@@ -334,11 +341,13 @@ def restRunCommand() {
 def restGetAppStatus() { restWrap { getAppStatus(reqId(params.id)) } }
 def restGetLogs()      { restWrap { getLogs(params.sourceType, params.id, (params.limit ?: 100) as Integer, params.contains) } }
 def restGetJobs()      { restWrap { getJobs(params.sourceType, params.id) } }
-def restSelfUpdate()   { restWrap { selfUpdate(reqStr(rawBody(), "request body")) } }
+def restSelfUpdate()   { restWrap { withUpload { src -> selfUpdate(src) } } }
 def restSelfStatus()   { restWrap { selfUpdateStatus() } }
 def restMonitor()      { restWrap { monitorReport(params.refresh == "true", params.clear) } }
 def restReadFile()     { restWrap { readFile(reqFileName(params.name)) } }
 def restWriteFile()    { restWrap { writeFile(reqFileName(params.name), reqStr(rawBody(), "request body")) } }
+def restUpload()       { restWrap { stageUpload(reqFileName(params.name), (params.offset ?: "0") as Long, reqStr(rawBody(), "request body")) } }
+def restUploadDelete() { restWrap { dropUpload(reqFileName(params.name)) } }
 
 private restWrap(Closure c) {
     try {
@@ -362,6 +371,89 @@ private restWrap(Closure c) {
 private Integer hubClientError(Exception e) {
     def m = (e.message ?: "") =~ /status code: (4\d\d)/
     return m.find() ? (m.group(1) as Integer) : null
+}
+
+// ======================================================================================
+//  Chunked uploads: the cloud relay drops requests and responses over 128 KB, so big sources
+//  are staged in File Manager chunk by chunk, then used with ?upload=<name> on the code calls.
+// ======================================================================================
+
+private String uploadFile(String name) { return "devbridge-upload-" + name }
+
+// Appends one chunk; offset must equal the bytes already staged (0 starts over).
+private Map stageUpload(String name, long offset, String chunk) {
+    String f = uploadFile(name)
+    byte[] cur = new byte[0]
+    if (offset > 0) {
+        def b = null
+        try { b = downloadHubFile(f) } catch (Exception ignored) { }
+        if (b == null) throw new IllegalArgumentException("No staged upload '${name}' to append to; start with offset=0")
+        cur = b
+    }
+    if (cur.length != offset) throw new IllegalArgumentException("offset ${offset} but ${cur.length} bytes are staged for '${name}'; resend from offset ${cur.length} or restart at 0")
+    def bos = new ByteArrayOutputStream()
+    bos.write(cur)
+    bos.write(chunk.getBytes("UTF-8"))
+    byte[] all = bos.toByteArray()
+    uploadHubFile(f, all)
+    return [success: true, name: name, size: all.length, md5: md5Hex(all)]
+}
+
+private Map dropUpload(String name) {
+    try { deleteHubFile(uploadFile(name)) } catch (Exception e) { return [success: false, error: "Could not delete staged upload '${name}': ${e.message}"] }
+    return [success: true, name: name]
+}
+
+// Runs c with the request body, or with the staged upload named by ?upload= (checked against ?md5=), dropping it after success.
+private withUpload(Closure c) {
+    String up = params.upload
+    if (!up) return c(reqStr(rawBody(), "request body"))
+    String name = reqFileName(up)
+    def bytes = null
+    try { bytes = downloadHubFile(uploadFile(name)) } catch (Exception ignored) { }
+    if (bytes == null) throw new IllegalArgumentException("No staged upload '${name}'")
+    if (params.md5 && md5Hex(bytes) != params.md5.toString().toLowerCase()) {
+        throw new IllegalArgumentException("Staged upload '${name}' has md5 ${md5Hex(bytes)}, expected ${params.md5}; re-upload it")
+    }
+    def r = c(new String(bytes, "UTF-8"))
+    if (r instanceof Map && r.success != false) {
+        dropUpload(name)
+        r = r + [fromUpload: name, uploadBytes: bytes.length]
+    }
+    return r
+}
+
+// A big source can take longer to compile than the relay waits, so ?async=true saves from a scheduled job; poll /savejob.
+private Map scheduleSave(String op, String type, String id) {
+    if (!params.upload) throw new IllegalArgumentException("async=true needs upload=<name>")
+    String name = reqFileName(params.upload)
+    def job = atomicState.saveJob
+    if (job?.phase == "running" && now() - (job.started as Long) < 10 * 60 * 1000) throw new IllegalArgumentException("Another save is running (${job.op} ${job.type} ${job.id ?: ''})")
+    atomicState.saveJob = [phase: "scheduled", op: op, type: type, id: id, upload: name, md5: params.md5, version: params.version, started: now()]
+    runIn(1, "runSaveJob")
+    return [success: true, phase: "scheduled", poll: "/savejob"]
+}
+
+def runSaveJob() {
+    Map job = atomicState.saveJob
+    if (!job || job.phase != "scheduled") return
+    atomicState.saveJob = job + [phase: "running"]
+    Map r
+    try {
+        def bytes = downloadHubFile(uploadFile(job.upload))
+        if (bytes == null) throw new IllegalArgumentException("No staged upload '${job.upload}'")
+        if (job.md5 && md5Hex(bytes) != job.md5.toString().toLowerCase()) throw new IllegalArgumentException("Staged upload md5 ${md5Hex(bytes)} != ${job.md5}")
+        String src = new String(bytes, "UTF-8")
+        r = job.op == "create" ? createCode(job.type, src) : updateCode(job.type, job.id, src, job.version)
+        if (r.success != false) dropUpload(job.upload)
+    } catch (Exception e) {
+        r = [success: false, error: "${e.class.simpleName}: ${e.message}"]
+    }
+    atomicState.saveJob = job + [phase: r.success == false ? "failed" : "done", finished: now(), result: r]
+}
+
+private String md5Hex(byte[] b) {
+    return java.security.MessageDigest.getInstance("MD5").digest(b).encodeHex().toString()
 }
 
 private String rawBody() {

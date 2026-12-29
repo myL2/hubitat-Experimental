@@ -170,7 +170,7 @@
       "namespace": "kkossev",
       "location": "https://raw.githubusercontent.com/myL2/hubitat-Experimental/main/drivers/Tuya/TuyaZigbeeTRVsThermostatsTest.groovy",
       "required": false,
-      "version": "1.2"
+      "version": "1.3"
     },
     {
       "id": "83aa1739-4609-42da-b7b4-3cc40818edf3",
@@ -330,7 +330,7 @@
       "required": false,
       "oauth": false,
       "primary": false,
-      "version": "1.4"
+      "version": "1.4.1"
     },
     {
       "id": "f509b4e4-8ee9-48f6-87ab-c03f50a98914",
@@ -360,7 +360,7 @@
       "required": false,
       "oauth": true,
       "primary": true,
-      "version": "1.2.0"
+      "version": "1.3.1"
     },
     {
       "id": "82f119b1-05e8-4cd8-ad5b-534f72b54fcd",
